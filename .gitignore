@@ -1,0 +1,5 @@
+# Local development tool configs
+.claude/
+.codegraph/
+.mcp.json
+.playwright-mcp/
