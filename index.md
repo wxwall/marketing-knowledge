@@ -83,6 +83,7 @@
 - [[wiki/synthesis/lantern-module-deletion|lantern-module-deletion]] — marketing-venue lantern 模块删除影响分析
 - [[wiki/synthesis/superhotitem-module-deletion|superhotitem-module-deletion]] — marketing-venue superhotitem 模块删除影响分析
 - [[wiki/synthesis/append-fund-batch-optimization|append-fund-batch-optimization]] — 追加出资批量性能优化需求（O(N²)→O(1)）
+- [[wiki/synthesis/bid-batch-optimization|bid-batch-optimization]] — 招商商品报名批量化改造（多 SKU 日期查询 + 按 SKU 独立指定档期报名）
 
 ## Sources（来源）
 

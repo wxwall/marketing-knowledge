@@ -1,3 +1,13 @@
+## [2026-09-28] technical-review | 招商商品报名批量化改造技术方案
+
+新增 [[wiki/synthesis/bid-batch-optimization|bid-batch-optimization]]，覆盖两个新接口：
+1. `searchBidDateListV2` — 多 SKU 活动日期查询（支持最多 100 个 SKU 批量查可报名档期，平铺返回）
+2. `batchBidV2` — 按 SKU 独立指定档期报名（每个 SKU 各自定义 actInfoIds，逐 SKU 独立校验/执行/报错）
+
+**更新**: index.md — Synthesis 节新增链接
+
+---
+
 ## [2026-07-15] trace | 非供应商出资比例校验规则
 
 排查"参数错误 非供应商出资比例不能小于1"校验原因。根因：`marketing-bidding` 的 `MarketingFundManager.checkFundDetailParam()` 中，非 VENDOR 出资方（总部/省区/百万兴店等）的出资比例必须 ≥ 1%。供应商可以为 0 以支持"全部由平台承担"的场景。
