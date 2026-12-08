@@ -1,3 +1,415 @@
+---
+## [2026-12-03] query | 30C 活动 261204442332 中 skuSn 038273477 无关联商品集
+
+根因：**多活动批量报名传错橱窗 ID**。12-01 17:51:31 运营一次 multiActivityBindItem 把 26 个 SKU（含 038273477）批量报入双12系列 10 个活动，请求携带的 itemScopeId=580747 是 **12-12 档期活动 261212442252 的"肉禽"橱窗**，不是 12-04 档期活动（261204442332）自己的。报名记录正常落库，橱窗关系却写到 12-12 活动橱窗名下 → 本活动中该 SKU 查不到商品集。代码缺陷：buildSingleBindItemRequest 把同一 itemScopeId 复制给每个活动（SubmissionServiceImpl.java:545），bindItemRequestCheck 只校验橱窗 ID 非空不校验归属（SubmissionChecker.java:221）。系统性证据：当天 5 笔问题报名（潘龙杰/王雨婷/杨静）及 12-03 徐知的报名传的全是 12-12 活动的橱窗（580747/580750/580751/580754/580770/580771）。影响面：双12系列 10 个活动共约 1100+ SKU 无橱窗关联（12-08/09/11 全军覆没各 158 个）。修复：12-03 18:21 起饶心仪批量失效+按本活动橱窗重报，038273477 已于 18:22:42 重新报入"肉禽"（580572，NORMAL）恢复；本活动尚余 48 个待重报。建议后端补橱窗归属校验 + 排查 B 端多活动报名的橱窗选择逻辑。
+
+**新增**: wiki/traces/bind-cross-activity-scope.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-12-03] query | 门店发红包退款进度与售后单排查（荣湖城燕子 430621105063 / 水岸天际红姐 430111110479）
+
+两门店先后咨询门店发红包未退/售后单。**售后单结论**：BWXD 门店发红包不走 `t_activity_tool_after_sale_record`（businessType 仅 BWXD_QB/BWXD_XDF），查无售后单正常，退款直接在原订单处理（第二次验证）。**时序规则（7 红包实测）**：券到期（tmAllToolsExqired）→ **+2 小时**营销侧发起（expire_log + toolRefundedFlag=2）→ **+约 1 天**交易侧落地 REFUND_TO_USER；退款等的是"券到期"而非"领取截止"。**三步定位**：toolRefundedFlag → expire_log → 交易子商品状态。荣湖城案例（12-02 查、12-03 复核）：7 个红包全部在流程内——11-23 两笔已退、11-25/11-29 复核确认落地、11-30 两笔（58.28 全未领全额退 + 66.24）12-02 晚按 +2h 精准发起、20.16 元那笔交易订单 CLOSED 未支付无需退款（redPacketStatus=3 + toolActivityId 空 = 未支付关闭）。水岸天际案例：红包 2127685388230770695 券 12-03 16:48 到期，退款当晚 ~18:48 发起，1 张未领（1.68 元）+ 未用部分，预计 12-04 到账。**注意**：t_red_packet 未领/未用金额在 ES 同步前（活动过期 6-7 天后）是默认值 0，真实领取情况看 activityRefundedAmount（=领取截止时未领部分）/refundNumber（=未领+未用）。
+
+**新增**: wiki/traces/store-redpacket-refund-progress-check.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-28] query | t_sku_lowest_price_daily 是定时任务跑的吗（多久跑一次）
+
+用户问 marketing-price 的 `t_sku_lowest_price_daily` 是否定时任务生成、频率多少。结论：**不是定时任务，是消息驱动**。写入唯一入口 = 消费 RocketMQ 主题 `PORTAL_PRODUCT_INFO_ETL`（`ProductInfoListener` → `LowestProductPriceServiceImpl.recordDiscountPrice` → `SkuLowestPriceSupport`）。每条商品消息针对该 SKU 重算券后价，按 `skuSn+dt+saleAreaId` 写当天记录：无则 insert（daily + journal 流水），有则比最低价更新（更低才改 lowest*，last*/availableTicket 随最新刷新、version+1）；`dt` 取计算当时业务日。故刷新节奏=消息频率，无固定周期；同一天内反复刷新。旁证：全模块 `recordDiscountPrice` 仅 `ProductInfoListener` 调用，Dubbo Facade 只暴露查询不暴露写入，且无 `@Scheduled`/ElasticJob/xxl/quartz 命中。上游生产端（商品门户 ETL）不在本仓库，marketing-price 及 demo 下 portal-common/promotion-datasyn/batch/task 均未找到该 topic 生产者 → 固定周期需查上游系统调度。
+
+**新增**: wiki/traces/sku-lowest-price-daily-write-mechanism.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-27] query | TJHL 编辑实例报"人群和活动时间不匹配"（生产实例 355011）
+
+生产编辑天降好礼实例 355011（activityCode 260104951997，模板 409）报 failed："人群：365天没买过可口可乐的活跃用户 和活动时间不匹配"。根因：人群有效期止 `2026-12-30 23:59:59`（`marketing_intelligence.t_crowd` id=48200）**比活动止早 1 天**。活动止经**动态时间漂移**（`dynamicTime.endTime` 2026-12-31 22:59:59 **+1 小时**）后为 `2026-12-31 23:59:59`；校验要求人群覆盖 `[max(活动起,现在), 活动止]`（活动已开始→起点取现在；终点硬要求）。对照：同批 48201（百事）有效期止 2026-12-31 23:59:59 → 通过；47860=12-31、47865/47982/47986/47997=2027、46970=2031 均通过。修复：把人群 48200 有效期止调到 ≥ 2026-12-31 23:59:59，或把活动止设到 ≤ 2026-12-30 23:59:59。
+
+**新增**: wiki/traces/tjhl-edit-crowd-end-time-short.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-27] fix | 校正：人群时间校验的比较起点是 max(活动起, 现在),非原始活动起
+
+用户反馈:测试环境编辑时,设"人群开始时间晚于活动开始时间"仍保存成功。校正上一条 trace 的口径——比较起点**不是**原始活动开始时间,而是 `max(活动开始时间, 当前时间)`(`CrowdDateRuleValidator.java:66` 把 startTime 替换为 now)。故**活动已开始**时,人群只须覆盖"现在→活动止",人群起只要 ≤ 现在即通过(预期行为);活动**未开始**时人群须覆盖整段活动期。若活动明确未开始仍通过,则为该人群未进校验集合(收集仅覆盖固定槽位;`getAllNodeByTypeWithNoHidden` 跳过隐藏/未开启节点;天降好礼只读第一个 TJHL_CONFIG 节点的 CROWD_DATE_CONFIG)。
+
+**更新**: wiki/traces/tjhl-instance-crowd-time-check.md — 校正比较起点口径 + 补"高频误读"说明
+
+---
+## [2026-11-27] query | 天降好礼活动实例创建时的人群时间判断
+
+查"marketing-activity 创建 TJHL 活动实例时人群时间如何判断"。结论：分两层，且创建/编辑有差异。**①通用人群有效期**（`CrowdDateRuleValidator`+`CrowdDateValidatorHandler`）：汇总准入/排除/抽奖/任务/任务V2/邀请有礼/TJHL 各类人群，去规则中心查详情后逐个判断——要求**人群生效期完全覆盖活动起止时间**（人群起 ≤ 活动起 且 人群止 ≥ 活动止），否则"人群和活动时间不匹配"；活动已开始时起点取当前时间。**②可用性差异**：handler 第4参 isCreate 即 `InstanceSaveRequest.isSave()`（新建默认 true、编辑 `editInstance()` 置 false），"编辑才校验、创建不校验"——编辑时人群 `isAvailable=false` 报"数据暂未加载完毕"，创建跳过。**③TJHL 日期配置校验**（`CrowdDateV2Validator`）：`CROWD_DATE_CONFIG` 入参须 3 元组，每个日期 key 须 `yyyyMMdd` 且**落在活动期内**，人群/奖品/概率不可空、优先级≥1、概率值只能是 0 或 100。`TjhlNodeManager.afterCreateNodeInstance` 只做 awardId 映射，非时间判断。
+
+**新增**: wiki/traces/tjhl-instance-crowd-time-check.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-27] fix | 结论校正：251→434 系人工手动补标，非系统自动补
+
+用户指出：11-27 档期标签由 251 涨到 434 **是其本人手动补进去的**，不是系统自动补齐。据此修正：**系统无自动补标能力**——加明细失败后不会自动重试，缺标只能靠人工手动补偿（Apollo 配置 itemId + 手动补偿任务）。已据此改 `wiki/traces/bid-tag-count-less-than-report.md`（去掉"系统在实时补标/数据在变"的表述）。其余结论（11-23 批量复审打爆标签服务分布式锁导致加明细失败）不变。
+
+**更新**: wiki/traces/bid-tag-count-less-than-report.md — 校正"补标"表述
+
+---
+## [2026-11-27] query | 招商工具标签商品数少于报名数（续：11-28 档期 + 结论校正）
+
+补查 11-28 档期（actInfoId 1584232，工具 2026112300160719698「湘中平价菜场福利券1128」）：标签 T2026112359435=428，报名去重 435 → 未进标签 7 个（同 11-27 档期机制）。**结论校正**：初版判"商品未同步到商品线"不成立——同一 skuSn(038272845) 在相邻档期 11-23 同一时刻加成功、在 11-27 档期直到 11-27 10:41 才补上，且缺失商品随后被补齐。真因是 **11-23 大批量复审通过打爆营销标签服务**：Track（marketing-activity-management）实测 11-23 14:00-15:00 有 196 条 `执行编辑标签规则操作, 获取分布式锁异常`（每 tagCode 一把锁被并发争抢超时），个别为"标签规则停用+发布成功不允许编辑"。失败即少加、无强一致自动补标。另发现 11-28 档期独立异常：报名表 813 行/435 商品（同 SKU 2~3 条完全重复），来自 11-27 上午 09:59-10:55 批量报名重复插入。观测到 11-27 档期标签由 251 补至 434——**系用户手动补偿补入，非系统自动**（说明系统不会自动补标，缺标需人工介入）。
+
+**更新**: wiki/traces/bid-tag-count-less-than-report.md（重写结论+补 11-28 数据）
+**更新**: index.md — 该 trace 摘要行
+
+---
+## [2026-11-27] query | 招商工具标签商品数少于报名数（平价菜场福利券 202609119033）
+
+排查"招商 code 202609119033 某档期报名 436 商品、生成的营销工具 2026112300160719699「湘中平价菜场福利券1127」里商品标签只有 251 个"。结论：**报名 ≠ 进标签**。工具里的商品标签是在商品**复审通过那一刻逐个把 SKU 追加进去**的，追加前要求该 SKU 已在**商品线（促销活动商品库）**；不在则被跳过（招商侧 WARN「还没同步到商品线」）或抛异常（标签侧「商品标签-审核通过处理异常」），且**无可靠自动补偿**（自动补偿仅靠后续商品同步消息，手动补偿只处理 Apollo 显式配置的 itemId）。线上核实：档期 1584231（11-26~11-27）PASSED 报名 436，标签 tagCode T2026112359443 有效明细 251，差集 185 个均为 11-23 复审/更新（那时商品未进商品线）；同日 14:10~14:40 有 ~99 条 ERROR + WARN 实证；11-25 22:53 那批（商品已在商品线）成功批量进标签 ~203。建议短期对缺失商品核商品线状态后用补偿补标，长期做"最终一致+自动补标/生效前全量对账"。
+
+**新增**: wiki/traces/bid-tag-count-less-than-report.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-26] query | xsyx.retry.server.host 配置用途（venue / task）
+
+查 `xsyx.retry.server.host` 干啥用。结论：**xsyx-retry 分布式重试框架的客户端配置——重试服务端地址**；marketing-venue 与 marketing-task 都用 `@EnableXRetry` 接入该框架（group 分别 "marketing-venue" / "marketing-task"），故都读它。配置类 `XRetryProperties`(`@ConfigurationProperties(prefix="xsyx-retry")`，字段 group + server.host/port，host 默认 127.0.0.1) → 键 `xsyx-retry.server.host`（jar 里前缀是连字符）。用法：`@Retryable(retryStrategy=ONLY_REMOTE)` 的方法失败时不上本地重试，dispatch 到该 host 的服务端，服务端持久化后 callback 客户端重放（端点 /dispatch/v1、/callback/v1、/sync/version/v1）。实际使用点：venue `YqylV3DrawManager.draw`(YQYL3.0_Chain_Draw)、task `FinishedGradeServiceImpl.notify`(awardTrigger)、task `RetryDemoClient`。注意：task 另有自研 `@AsyncRetryable`(marketing-common) 与本配置无关。定位方法：反编译本地 m2 的 xsyx-retry-* jar。
+
+**新增**: wiki/traces/xsyx-retry-server-host.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-25] impl | 提报系统"修改通知人"接口实现（megrez）
+
+在 `marketing-megrez` 仓基于 `origin/master`(c8ba4f685) 拉出分支 **feature/submission-notifier-modify-interface** 并实现"修改通知人"接口。端点 `POST /activity/change/modifyNotifier`（同 `/tjhl/...`）。新增请求 DTO `NotifierModifyRequest`(submissionActivityId + notifierList)。链路：Controller → SubmissionServiceImpl(事务) → SubmissionChecker.modifyNotifierCheck(非空+活动存在/失效校验) → SubmissionSupport.modifyNotifier(读旧 ext→反序列化 ActivityExt→setNotifierList→`updateExtBySubmissionId` 仅更新 activityExt 列→addRecord)。新增操作场景枚举 `OperateSceneStatusEnum.UPDATE_NOTIFIER`。改动 6 文件 + 新增 1 文件。未 commit；未编译（Qoder 加密，需 IDE 内编译）。验证：git diff 干净、import 齐备、磁盘文件仍为 TSD 加密（编辑往返安全）。
+
+**更新**: wiki/traces/submission-notifier-modify-interface.md — 追加"实现"小节
+
+---
+## [2026-11-25] query | 提报系统"修改通知人"接口入参分析
+
+确认 30C 新增"修改通知人"接口需要哪些入参。结论：入参 = **活动标识 + 通知人列表**。通知人存于扩展表 `t_submission_activity_ext.activityExt`(JSON) 的 `notifierList`，元素 `NotifierInfo` 仅 `userId`+`userName` 两字段（userId 是 Kylin 用户 ID）。提出方设想的"活动+人名+userId"方向正确，但三处需调整：①通知人应是**列表**（覆盖式），不是单个；②活动标识建议传 `submissionActivityId`(Long)，扩展表按其关联，若只有 `activityCode` 需反查 ID；③**操作人不需前端传**，由 Kylin 登录态切面注入。实现要点：改通知人必须"读旧 ext→反序列化→set notifierList→序列化→按活动ID更新"，**禁止整段覆盖**（否则品牌白名单/人群规则等 ext 字段被冲掉，样板见 `SubmissionSupport.updatePrecreateActivity`）。该改动不影响下游（只影响 `SubmissionNotifierJob` 次日提醒），是否限状态/校验操作人为产品决策。
+
+**新增**: wiki/traces/submission-notifier-modify-interface.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-24] query | 满赠活动是否判定赠品库存
+
+结论：**不判定**。到店满赠(`GiftTicketDomainBuilder`)只校验优惠条件/赠品描述/赠品列表(≤6、不重复、skuSn/售价/赠送份数必填且≥1)，再用 `productQueryService.getProductsBySkuSns` 取赠品基础信息（CommonSkuSnDTO 无库存字段）；进货宝满赠(`RewardGiftTicketDomainBuilder`)只校验优惠条件/主商品/优惠阶梯。`checkGift` 是重复/冲突校验（同区域同时段已有满赠）。预冻结库存(StockClient)只用于单品促销/套餐/积分换购（reqDTO 取 promotionSingle 的 stockLimit/skusn），不含满赠赠品。
+
+**新增**: wiki/traces/gift-activity-stock-check.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] query | t_sync_goods_info 售卖/展示时间字段来源
+
+确认表里 `tmBuyStart/End`、`tmDisplayStart/End` 来源。结论：**非本系统产生，是回查源系统档期后镜像落库**。两条路径：①供应链(V3) `supplyGoodsInfo2Entity:317` 取 `supplyGoodsInfo.getScheduleInfo()`（ProductReportScheduleDto）的 tmBuy/tmDisplay 时间（`:384-389`），数据来自 `queryProductReportDetail`→`productReportQueryFacade`（供应链提报商品）；②商品线 `saleGoodsInfo2Entity:456` 取 `saleGoodsParam` 的 tmBuy/tmDisplay（`:479-482`），数据来自 `queryActivityProductDetailByEskuSns`→`itemSaleQueryFacade`（商品线 Redis）。时间值是消息到达时按 key 回查源系统的快照，非消息体携带。价格变更 topic 不碰时间。
+
+**新增**: wiki/traces/goods-sale-time-field-source.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] trace | 038273254 改售卖时间未同步 — 未收到变更消息
+
+运营在其他系统改 038273254 售卖时间后我方未同步。查：`t_sync_goods_info` 该行 `tmSmp=2026-11-18 16:50:01`（今天没动过）。Track 逐小时排查（10:00~14:30），按 skuSn `038273254` 只命中 18 条 `queryGoodsPageData` 搜索日志（10:17/10:31/10:36-10:38），按 spuSn `20261117110374101259613` 的 INFO/WARN/ERROR 全为 0，`待入库数据 038273254`=0，活动平台「商品变更」路径=0，megrez 同 skuSn/spuSn 也=0。同期 activity-management「待入库数据」日志每半小时数百~数千（消费者健康）。判定链路：收到消息必打入口 INFO(jsonMsg 含 spuSn)、写库必打「待入库数据」(含 skuSn)、丢弃必打 WARN(含 spuSn)——三类全无 → **消息没到活动管理中心**，非处理异常。原因指向源端未发/发到未订阅 topic。建议找改动系统确认发布 topic，并在 RocketMQ 查该 spuSn 消息。
+
+**新增**: wiki/traces/goods-sale-time-change-not-received-38273254.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] trace | 售卖时间变更是否同步到 t_sync_goods_info
+
+确认改售卖时间会不会同步。结论：消费端被动同步——写 `t_sync_goods_info` 的商品消息只有三条：①`SUPPLY_CHAIN_OPS_SYNC_TO_MARKETING_TOPIC`（供应链提报变更，`syncSupplyGoodsData` 回查后写 tmBuy/tmDisplay 时间）②`MARKETING_ACTIVITY_PLATFORM_ITEM_OPERATE_TOPIC`（活动平台商品变更，`GoodsDataSyncImpl`→`syncSaleGoodsData`，同样带时间；DELETE_SKUSN 除外）③`ITEM_PRICE_CHANGE_TOPIC`（只改价格字段，**不带时间**）。时间值来自用 reportSpuSn/externalSkuSn 回查源系统的快照，消息一到即为最新。触发条件在源系统（供应链/商品平台），不在本仓库。`updateBySkuSnSelective` 含时间列（非空才更新），写库方法本身不打日志。
+
+**新增**: wiki/traces/goods-sale-time-sync.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] trace | t_sync_goods_info 同步链路的日志埋点
+
+确认写 `t_sync_goods_info` 时是否打日志。结论：消费/服务层会打，真正写库的 `saveGoodsData`（GoodsDataSyncManager.java:606，insert/update）**不打**。供应链同步路径：监听器 `SupplyGoodsDataSyncListener.onMessage:35` INFO 打原始 MQ 报文(jsonMsg)，`syncSupplyGoodsData:125` INFO 打「待入库数据，参数打印，syncGoodsInfo=…」（含 skuSn）；商品线路径 `syncSaleGoodsData:214` 同样打「待入库数据」；价格变更 `syncGoodsPriceChange` 只打 skuSn 不存在/重试(INFO)。丢弃路径为 WARN（:113/:119/:202），锁冲突 WARN，异常 ERROR。追同步轨迹按 `待入库数据` INFO 筛即可。
+
+**新增**: wiki/traces/goods-sync-logging.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] trace | 招商选品 searchOnlineGoods 返回空 — skuSet 用错列 + 展示时间不匹配（038273254）
+
+承接上一 trace，用户给 `POST /bidding/bid/invite/searchOnlineGoods` 的 curl（skuSet=["038273254"]，tmDisplay 11-23，bidInviteId 1107484）。链路：bidding `BidInviteItemServiceImpl.searchOnlineGoods` → `ExternalGoodsManager.queryScheduleItem`（含招商区域、includeVersion=V3）→ `GoodsClient` → 活动管理中心 `ActivityGoodsServiceImpl.queryGoodsPageData` → `SyncGoodsInfoMapper.xml` 作用 `t_sync_goods_info`。两处硬性不匹配：①`skuSet` 映射到 `sku`（总部SKU）列，而 038273254 是 skuSn（总部SKU=500942770），`sku='038273254'`=0、`skuSn='038273254'`=1；按 skuSn 搜应传 `skuSns`。②展示时间用"重叠"过滤，窗口 11-23，该商品展示期 11-20 不重叠（038273176 的 11-25 也不重叠）→ 被过滤。品类/区域/dataStatus/version 均满足，非数据权限。**修正**：改传 `skuSns` 或总部SKU，并把展示时间窗覆盖商品展示期。
+
+**新增**: wiki/traces/search-online-goods-empty-38273254.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-23] trace | 按 SKU 查招商活动信息返回空 — 038273254 无报名记录（非数据权限）
+
+饶心仪在「30G」搜商品，`038273254` 查不到（`038273176` 能查到），疑数据权限。查 Track 日志（traceId 6b03a1cd…，10:15:41）走 `BidInviteItemServiceImpl.queryItemActivityInfo`，入参 skuSns=[038273254,038273176]。看代码：该查询 SQL（`BidInviteItemMapper.xml:754`）**无任何数据权限过滤**，只过滤 `status='PASSED'` + `scheduleStartTime` 在区间内 + skuSn 命中；日志只打印入参和耗时、不打印结果。查线上库：`038273254` 在 `t_activity_bid_invite_item` 主表+history 均为 0 条（不限状态/日期）→ 从未报名任何招商活动；对照 `038273176` 有 14 条 PASSED，挂在她自建的两个新品频道活动「一口尝鲜」(202610128915)、「宝藏新品福利券」(202610223071)。**结论：不是数据权限，是 038273254 根本没进过招商报名。** 两商品都在 goods 同步表(V3)但提报表也无记录，038273176 的报名来自新品频道招商。
+
+**新增**: wiki/traces/bid-item-activity-not-returned-38273254.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-20] fix | 超值换购修改优惠金额：收紧为仅生效中商品可改
+
+按评审意见收紧状态规则：原实现允许 `FROZEN` 商品直接改金额（改完仍冻结、无声生效），语义不清且偏离需求。改为仅 `ACTIVE` 可改（内部冻结→改→解冻）；`FROZEN` 报错"请先解冻后再修改优惠金额"；`ANOMALOUS`/状态异常报错。改动 `MarketingGoodsServiceImpl#doUpdateTicketAmt`。
+
+**更新**: wiki/synthesis/promotion-exchange-update-ticket-amt.md — 状态规则改为"仅生效中商品可改"
+
+---
+
+## [2026-11-19] trace | goodsSku 为空的下游影响（补充分析）
+
+在上一 trace 基础上补查 `t_sync_goods_info.sku`（总部SKU，来源供应链回查 `getGoodsSku()`）的下游消费链路。落库后经 `ActivityDataSyncMapStruct.convertGoodsToEsData` 同步进 ES 索引 `t_sync_goods_info`。下游消费者：ES 商品筛选（`GoodsEsManager.buildBoolQueryBuilder:121`）、DB 活动商品查询（`ActivityItemQueryMapper.xml:77`）、仓库取消商品查询（`WarehouseCancelActivityGoodsInfoMapper.xml:47`）、列表展示字段（`ActivityItemManager.conventionalAssignment:473`）。**结论**：sku 为空不会报错、不影响入库（判重/更新走 skuSn，查询过滤条件判断的是入参而非库值）；仅导致①运营按"总部SKU"搜索时漏查该商品，②列表"总部SKU"列显示为空。影响不外溢到其它系统。
+
+**更新**: wiki/traces/supply-chain-ops-sync-goods-sku-impact.md — 扩充"goodsSku 为空的影响"为下游链路+消费者表+结论
+**更新**: index.md — 该 trace 描述补充下游影响
+
+**线上核实（同 2026-11-19）**: 表在实例 488/polarDB 库 `marketing_activity_manage`。全表 383,061 行，`sku` NULL 仅 1 条、空串 0 条；唯一 NULL 为 id 142928「测试组合商品」`version=V2`（线下录入，非供应链 V3）。列 `sku` 可空非 NOT NULL、写入无兜底。结论修正：不是"永不为空"，而是"数据基本不为空 + 引用方式空安全"两层成立。
+
+**整条链路（同 2026-11-19）**: 补查 sku 的全部引用——入口 4 个（活动商品查询页/商品统合查询页/兴站取消/招商选品列表），消费分两类：筛选类 4 处（ES `GoodsEsManager:121`、活动商品 `ActivityItemQueryMapper.xml:77`、仓库取消 `WarehouseCancelActivityGoodsInfoMapper.xml:47`、商品统合 `SyncGoodsInfoMapper.xml:393/380`，均以入参非空守卫）；展示类 6 处（`ActivityItemManager:473`、`ActivityItemQueryMapper.xml:114`、`ActivityItemServiceImpl:283`、`ActivityBiddingV2Manager:98`、`ExternalGoodsManager`→GoodsDTO、`Base_Column_List`）。全链路无 `getSku().` 解引用 → 不报错；空值只导致"按总部SKU搜不到 + 列表该列显示空"。`t_sync_goods_info` 全仓库仅本模块引用，无跨系统影响。
+
+---
+
+## [2026-11-19] implementation | 超值换购修改优惠金额接口落地
+
+在 marketing-tool-activity + web-marketing-boss 两仓库同名分支 `feature/promotion-exchange-update-ticket-amt`（基于 origin/master）实现 `POST /marketing/toolActivity/promotionExchange/exchangeGoods/updateTicketAmt`，金额单位**元**。共 7 个文件：
+- facade-api：新增 `MarketingGoodsUpdateTicketAmtRequest`（BigDecimal 元，`@DecimalMin 0.01` + `@Digits` 两位小数）；`MarketingGoodsFacade#updateTicketAmt`
+- facade-impl：代理
+- service 接口 + impl：核心逻辑（TValidation → 元转分 → 金额下限/上限校验 → 活动未开始校验 → 同锁 → 冻结/改DB/解冻），复用私有 `updateStatusFrozen`/`updateStatusUnfrozen`；仅 `ACTIVE` 可改，冻结/失效均报错
+- dal：`ToolActivitySkuSnRelMapper#updateTicketAmt` + XML（驼峰列 `ticketAmt`/`toolActivityId`/`skuSn`）
+- boss：`ToolActivityMarketingGoodsClient#updateTicketAmt` + Controller 接口
+
+**注意**：本机 mvn 编译被既有根 pom 问题（flatten 插件 `${marketing-domain.version}` 未解析）阻塞，未编译验证，需 CI 编译；boss 依赖 `marketing-tool-activity.api.version` 当前 2.40.2-SNAPSHOT，需升级到含新接口的 facade-api 版本。
+
+**更新**: wiki/synthesis/promotion-exchange-update-ticket-amt.md — 补实现要点、驼峰列名、发版依赖
+
+**注意**: marketing-tool-activity 原 `shield_plan` 分支上的 `active.puml` 未提交改动已 stash（`stash@{0}`，message: active.puml WIP before promo-exchange-update-ticket-amt），需回到原分支后 `git stash pop` 恢复。
+
+---
+
+## [2026-11-17] technical-review | 超值换购活动未开始时修改优惠金额接口方案
+
+Grill 确认方案：新增 `POST /marketing/toolActivity/promotionExchange/exchangeGoods/updateTicketAmt`，单商品 JSON 请求，1 步原子操作（内部冻结→改 ticketAmt→解冻）。复用现有 `updateStatus` 的缓存刷新机制，不新增缓存方法。活动时间校验由 `ToolActivityDTO.tmStart` 兜底。金额约束 ≥ 0.01 元。
+
+**新增**: wiki/synthesis/promotion-exchange-update-ticket-amt.md — 完整技术方案（背景/接口设计/处理流程/改动清单/缓存一致性/影响评估）
+**更新**: index.md — Synthesis 节新增链接
+
+**调整（2026-11-19）**: 接口金额单位由分改为**元**（入参 `BigDecimal`，≥ 0.01、最多两位小数，`@DecimalMin`+`@Digits` 校验），内部经 `MoneyUtil.convertFromYuan()` 转分落库，DB 列 `ticket_amt` 仍以分存储。
+
+---
+
+## [2026-11-16] trace | SUPPLY_CHAIN_OPS_SYNC_TO_MARKETING_TOPIC 消费方及 goodsSku 影响分析
+
+查 topic `SUPPLY_CHAIN_OPS_SYNC_TO_MARKETING_TOPIC` 的消费方。结论：活动管理中心（`marketing-activity-management`）的 `SupplyGoodsDataSyncListener` 消费。消息结构 `OpsDataDTO` 只有 activityId/itemId/reportSpuSn 三个字段，无 `goodsSku`。处理流程只取 `reportSpuSn` 回查供应链系统取完整数据。**原 MQ 消息中的 goodsSku 为空无影响**——多余字段被忽略，真正落库的 goodsSku 来自供应链回查结果。
+
+**新增**: wiki/traces/supply-chain-ops-sync-goods-sku-impact.md
+**更新**: index.md — Traces 节新增链接
+
+---
+## [2026-11-10] technical-review | 提报活动通知发布报错：引用不存在的 BaseResultMap
+
+通知人功能（commit `39ca1fae4`）发测试环境后 SyncScopeItemJob 报 `Result Maps collection does not contain value for SubmissionActivityMapper.BaseResultMap`。根因：新增的 `getByActivityDate`（SubmissionActivityMapper.xml:628）引用 `BaseResultMap`，但该 XML 是纯 resultType 风格、从未定义 resultMap（megrez 其它能引用 BaseResultMap 的 Mapper 都是先在各自 XML 里定义过）。MyBatis 对引用悬空的语句**挂起不报启动错**，运行期首次 mapper 语句解析时重扫挂起语句才抛异常——报错栈指向的同步 Job 是受害者不是肇事者。
+
+影响面：挂起语句阻塞所有 mapper 语句解析，测试环境 megrez 全部 DB 访问陆续报同样错误（含通知 Job 自身 10 点必炸），重启无效。
+
+修复：resultMap 改 resultType 指向 SubmissionActivity 实体，一行属性改动，已在工作区修改（未提交）。需重新打包发布后调活动列表接口冒烟验证。
+
+**新增**: wiki/synthesis/submission-notifier-resultmap-error.md — 报错分析页
+**更新**: index.md — Synthesis 节新增链接
+
+---
+
+## [2026-11-06] trace | 超值换购商品清单存储与缓存机制 — SKU 038070589 在工具内但 FROZEN
+
+查工具 `2026110600158540120`「湘中超值换购1111」是否含 SKU 038070589：**在**（零食乳饮 Tab，sort=2，金额 1 元，库存 1000），但 **status=FROZEN**（14:29 加入，14:49 冻结；同 Tab 038263275 于 14:48:59 新入，疑似运营换品）。工具共 6 商品 4 Tab，11-11 当天场，非提报创建。
+
+存储与缓存结论：商品清单在 `t_marketing_tool_activity_skusn_rel`（券库 162 按工具尾数分片），Redis key `MARKETING:GOODS:DETAIL:TOOL:{activityId}:{skuSn}` **无 TTL**，读路径 **无 DB 兜底**（缓存缺失=不生效）；服务层**无改金额接口**，改库存/排序只补丁缓存不回源。改金额安全路径 = 冻结态 SQL 改 DB（status='FROZEN' 守卫）→ 后台解冻重建缓存；禁止 ACTIVE 态直改、禁止 SQL 解冻。
+
+**新增**: wiki/traces/promotion-exchange-goods-storage-cache.md
+**更新**: index.md — Traces 节新增链接
+
+---
+
+## [2026-11-05] trace | SKU 在价格服务中的优惠/券使用查询
+
+查询 SKU `038180284` 在 marketing-price 中的单品促销优惠。涉及三个数据源：`marketing_price`(polarDB 488) 的 `t_sku_lowest_price_daily/journal` 查到 `availableTicket` 含 ticketId、usedAmt、ticketType；`frxs_marketing_tool`(162) 的 `t_marketing_tool_activity` 查到 rightsType=PROMOTION；`t_marketing_tool_custom_rule` 确认无 crowdRule。代码分析确认分享场景（PRODUCT_PAGE_SHARE）的 ProductItemShareFilter 只移除有 crowdRule 的促销活动，该券不被过滤。
+
+**新增**: wiki/traces/sku-price-service-coupon-query.md — 完整查询方法、过滤链分析、排查思路
+**更新**: index.md — Traces 节新增链接
+
+---
+
+## [2026-11-05] docs | 补充定时通知接口文档到 wiki
+
+在 [[wiki/synthesis/submission-notifier-schedule]] 中补充接口文档章节：
+- NotifierInfo DTO、ActivityInfoRequest/ActivityExt 新增 notifierList 字段
+- REST API：POST /save、/submit、/temporarySubmit 入参扩展
+- REST API：GET detail 出参含 notifierList
+- Dubbo Facade：SubmissionExternalFacade.create() 外部创建入口
+- SubmissionNotifierJob ElasticJob 配置和执行逻辑
+- MQ 消息体格式、消息模板
+- 数据流全貌图
+
+---
+
+## [2026-11-04] implementation | 提报活动通知人企微提醒功能
+
+在 marketing-megrez 分支 `feature/submission-notifier-schedule` 实现通知人定时提醒功能：
+- **NotifierInfo DTO** — userId + userName，选人组件解析为 Kylin UID
+- **ActivityExt/ActivityInfoRequest** — 新增 notifierList 字段，存入 `t_submission_activity_ext.activityExt` JSON
+- **SubmissionNotifierProducer** — 发 MQ 到 `MARKETING_NOTIFICATION_MSG_TOPIC`，复用 marketing-batch 企微通道
+- **SubmissionNotifierJob** — ElasticJob，cron `0 0 10 * * ?`，查明天活动+有通知人→逐人发 MQ
+- **兜底逻辑** — 提交时若>10:00且活动日期=明天，立即发送（不依赖定时任务）
+- 通知人列表在 JSON 字段存储，零新表零新 Mapper
+
+**新增 4 个文件，修改 4 个文件**。commit `39ca1fae4`
+
+---
+
+## [2026-11-04] trace | 门店发红包退单后不退券 — 红包显示已使用不退回
+
+门店"兴盛优选十里天池佳佳免费送货上门"（430104112733）反馈：给顾客发了一个1.68元满减红包，顾客已使用，但订单退款后红包仍显示"已使用"。排查结论：
+
+1. **订单尚未退款** — 顾客大米订单（261101001101099072962373）交易状态仍为 PAID/INITIALIZED，并未发生退款，红包显示已使用正常
+2. **即使退款也不退券** — 该券 `ticketIsRefund=NO`，红包类券走 NonTicketRefundDomain，退券永远返回 false，退款只退现金实付不退券优惠
+
+**新增**: wiki/traces/store-redpacket-not-return-after-refund.md — 排查过程与结论
+**更新**: index.md — Traces 节新增链接
+
+## [2026-11-04] domain-model | 提报活动企微通知人定时提醒
+
+Grill 确认需求：marketing-megrez 创建提报活动时使用选人组件录入通知人（企微UserID）；每个活动是单日活动，在活动日期前一天 10:00 通过企微应用消息发送通知（消息卡片含活动信息，可跳转详情页）。通知人和审批流无关，独立管理。当天 10:00 前创建的明天活动也纳入通知范围。活动改期/取消不额外通知，发送失败只记日志。一步到位交付。
+
+**新增**: wiki/synthesis/submission-notifier-schedule.md — 领域模型（NotificationTask 实体/状态机/定时任务流程/企微消息模板/影响分析）
+**更新**: index.md — Synthesis 节新增链接
+
+---
+
+## [2026-10-26] synthesis | 多活动商品池批量搜索方案
+
+Grill 确认方案：在 `/goods/search` 基础上新增多活动批量搜索，宽松交集语义。所有活动必须同区域，取覆盖所有活动日期的窗口 `[最早-1天, 最晚]` 传入 `tmDisplayStart/End`，调一次 `queryGoodsPageData` 完成搜索，分页不受影响。规则校验由报名阶段处理。`POST /goods/search/multiActivity`。
+
+**新增**: wiki/synthesis/multi-activity-goods-search.md
+**更新**: index.md — Synthesis 节新增链接
+
+## [2026-10-22] synthesis | 反查多活动共同报名商品方案
+
+Grill 确认方案：运营选中最多 20 个提报活动，反查**在所有活动中都报名**的 SKU 交集。SQL `GROUP BY skuSn HAVING COUNT = N`，排除已删除商品（sortSeq != -1），`searchReportInfo` 批量补名称和主图（查不到的 SKU 打 WARN 日志忽略）。活动 ID 不存在时报参数错误，不校验活动状态。返回 skuSn + skuName + primaryImages（新建轻量 DTO），不分页。`POST /activity/query/commonBindedItems`，放在 `ActivityChangeController`。
+
+**新增**: wiki/synthesis/common-binded-items-query.md
+**更新**: index.md — Synthesis 节新增链接
+
+## [2026-10-22] synthesis | 跨活动橱窗结构一致性查询接口
+
+30C 需求：B端需要快速判断多个提报活动的橱窗结构是否一致。新接口 `POST /activity/manager/scope/consistent`：入参活动ID列表，批量查 `t_submission_activity_item_scope` 后按 scopeName+scopeLevel 提取特征签名，集合比较。一致时仅返 `consistent:true`，不一致时返 false + 每活动完整橱窗详情。只读无锁。已编译通过。
+
+**新增**: wiki/synthesis/scope-consistent-query.md
+**更新**: index.md — Synthesis 节新增链接
+
+## [2026-10-22] query | 30C 提报提交时 itemScopeList 落库位置
+
+查 30C 提报活动提交（创建/编辑）时请求 `ActivityInfoRequest.itemScopeList` 的存储位置。结论：存 megrez 库 **`t_submission_activity_item_scope`**（提报活动橱窗表），由 `SubmissionSupport.createActivity()`/`updateActivity()`（:254/:287）→ `saveSecondItemScopeByAct()`（SubmissionItemScopeServiceImpl.java:126）写入，全删全插、`scopeLevel` 固定二级；单品类型（DAN_PQ/DAN_CX/DAN_SJYH）跳过不存。一级橱窗由 `batchCreateFirstItemScope()` 自动生成，不来自该字段。30C 拍档活动与普通提报共用同一创建链路。
+
+**新增**: wiki/traces/submission-item-scope-storage.md
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-20] synthesis | 提报活动多活动批量报名接口（30C）
+
+需求：30C 在现有「报名」基础上支持多活动批量报名。现有入口 `POST /activity/change/bindItem` 一次只能操作一个提报活动（活动 ID + 橱窗 ID + 一批 SKU），多活动只能前端循环，重复查商品、走规则校验、建兴站单品活动。已确认：所有活动共用同一批 SKU、仅普通报名、活动 ≤20 / SKU ≤500、活动之间错误隔离。新增 `POST /activity/change/multiActivityBindItem`，并做三层性能治理：①商品信息整个请求只查一次；②新增 `BindItemLocalCache`（ThreadLocal，仅多活动入口开启），缓存促销 SKU 查询、黑名单规则引擎、品牌白名单校验，未开启时原链路零影响；③兴站商品绑定异步化——主流程只绑主商品，兴站五要素/四要素由 `XzItemBindAsyncHandler` 本地线程池补绑，失败由每 10 分钟的 `InitXzItemMakeUpJob` 兜底；同时把 `getXzItemInfos` 的逐主站 SKU 查询改为兴站 SKU 并集分片批量查询（单活动最多 500 次降为 1~2 次）。逐活动仍复用原锁 key、独立事务、原校验与落库逻辑，单活动失败不影响其他。已通过 Maven 全模块编译。
+
+**新增**: wiki/synthesis/multi-activity-bind-item.md
+**更新**: index.md — Synthesis 节新增链接；删除错误的招商域方案页
+**代码**: marketing-megrez 分支 `feature/multi-activity-bind-item`（未提交）
+
+## [2026-10-20] trace | 提报活动"接收"接口（doReceive）逻辑
+
+查 30C 提报活动页面"接收"按钮对应的 `POST /megrez/activity/change/doReceive`。逻辑：校验 activityIds 非空且活动未失效（无角色/状态/重复校验）→ 在事务内把当前登录人写入 `t_submission_activity_handler.receiveUserId/receiveUserName` → 写一条场景为"活动接收"的操作记录。不改业务状态、不建券、不发 MQ；列表和导出的"是否接收"由 receiveUserId 是否有值推导。重复点击会覆盖接收人。注意与营销玩法域建工具后发的 `MARKETING_SUBMISSION_RECEIVE_ACTIVITY_TOPIC` 接收 MQ 是两条独立链路。
+
+**新增**: wiki/traces/submission-activity-receive.md
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-15] trace | 零食会员日满减券每用户限 2 张 — 退单后优惠不回来
+
+用户 17573202190 当天 3 笔旺仔复原乳（SKU 500829523）：前 2 笔各用 15 元满减券（103.5→88.5、108→93）后取消退款，第 3 笔 108 元无券可用（ticketAmt=0）。根因：活动「满减促销湖南湘中零食会员日-1015」（2026101400155459574）`t_marketing_tool_custom_rule` ruleCode=2/16 配置 `userIssuedLimitAmount=2`，每用户当天限发 2 张；前 2 笔已发满额度，且购买券 `ticketIsRefund=NO` 退单只退现金不发券/不回补额度。符合活动规则，非故障。
+
+**新增**: wiki/traces/snack-member-day-full-reduction-limit.md
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-14] query | 零食果饮日 4 个 SKU 追加出资失败排查
+
+追加出资活动 `261012361485`（零食果饮日）4 个 SKU（037874075/038231665/038207933/038248608）无出资。日志（marketing-megrez）确认 10-12 11:15 唐敏慧对 submissionId 1560552 发起 3 次 `appendActivityFundDetail`，参数含这 4 个 SKU（VENDOR 100%），但从未落库：fund_info.tmSmp 停在 10-10 创建时、updateUsername 仍为创建人毛亚迪、bidding/工具侧均无追加落库日志、无 ERROR。根因：追加发生在商品绑定（temporaryBindItem 11:15:52 / item 落库 11:16）**之前**，排重校验要求追加 SKU 已在活动商品列表 ⇒ 校验拦截直接返回。商品已绑定，重试追加即可。
+
+**更新**: wiki/traces/submission-fund-detail-query.md — 补充追加出资失败排查方法与根因
+
+## [2026-10-14] query | 提报活动出资明细查询
+
+查活动code `261012361485`（零食果饮日，DUO_PQ，区域101）出资明细。出资数据存在招商库 `marketing_bid_invite` 的 `t_marketing_fund_info`/`t_marketing_fund_detail`（按 submission 活动 id + instanceType='SUBMISSION' 关联），fundType=GOODS_RATE_BEARER。75 个 SKU：50 个 VENDOR 100%，25 个 XBSQ_SPYYB 100%。注意活动 code 可能漏位（261012361485 vs 261012361850 并存），查不到先 LIKE 确认。
+
+**新增**: wiki/traces/submission-fund-detail-query.md — 出资明细查询链路
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-10] trace | 招商实例有玩法 vs 只有营销工具的判别
+
+查"招商创建过程中，有玩法活动的招商实例 vs 只有营销工具的招商实例"由哪段代码决定。结论：判别点在 **marketing-activity 的 `BiddingInstanceServiceImpl.createAndActive()`**（不在招商侧）——总是先 createTool 创建营销工具，随后 `getBusinessType()` 取策略，仅当档期配置了"会场领券（VENUE_RECEIVE_TICKET）+ 大促限时限量（DCXSXL）"时返回 XSXL、策略非空才创建并激活玩法活动实例（`XsxlInstanceCreater` → `instanceService.saveInstance`）；否则 strategy==null 只留工具。数据来源为 `t_bid_invite_act_info_biz_instance.instanceInfo`（优惠方式实例 JSON）。注意 `activityTag`（活动关联标识）与"是否建玩法实例"（优惠配置决定）是两个不同维度。
+
+**新增**: wiki/traces/bid-instance-play-vs-tool.md
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-08] implementation | 批量复审优化已发测试环境，验证效果良好
+
+marketing-megrez 分支 `feature/batch-second-check-optimization`（commit 1cccb2b28）：兴站读取合并 + 标签移出主事务，已发布测试环境，批量复审超时问题验证有效。耗时日志落点：`【提报平台】内务复核通过耗时`（含 activityIds 数量与耗时）。上线前需 CI 编译，并回归单个复审（N=1）与临时变更回调路径（两者复用同一 `haSecondCheckPass`）。
+
+**更新**: wiki/synthesis/batch-second-check-optimization.md — 4.2.1 补充测试验证；index.md — 摘要已同步
+
+## [2026-10-08] trace | 门店发红包售后单记录核查
+
+核查门店"和美星城AD区果妈兴盛优选免费送货上门"（430103105508 / 66880002729361 / 邓钟）发红包售后单。结论：
+1. **查不到售后单是正常的** — BWXD 渠道退款不走 `t_activity_tool_after_sale_record`，在 `t_activity_expire_log` + 交易原订单直接退款。
+2. 该门店 t_red_packet 共 40 笔已支付红包（2516.64 元），31 笔有退款记录、9 笔全额领用无需退款。
+3. **疑点**：订单 261001009101081351290753（红包 2105478091324825607，165 元）营销侧已发退款（127.5 元，toolRefundedFlag=2），交易侧仍 PAID/INITIALIZED 未退款。**后续确认是已知原因**：交易与银行系统轧差导致其退款无法处理，无需继续追查。
+
+**新增**: wiki/traces/store-redpacket-after-sale-record-review.md
+**更新**: index.md — Traces 节新增链接
+
+## [2026-10-07] requirements | 优化批量复审需求文档
+
+新增 [[wiki/synthesis/batch-second-check-optimization|batch-second-check-optimization]]：提报系统 `haSecondCheckPass` 批量复审 >20 个活动超时。根因：整条链路在单事务 + `SECOND_CHECK_LOCK_KEY` 长持锁内逐活动串行处理，热点为 `createSkuSnTag`（逐多品活动同步 Dubbo 建标签，单次超时 15s）与 `batchCreateXzSingleActivity`（逐活动多次外部 RPC）。方案：主事务瘦身只留状态更新/橱窗绑定/记录，标签与兴站创建移出事务异步化（可重试、最终一致），校验层改批量查询。
+
+**更新**: index.md — Synthesis 节新增链接
+
+## [2026-10-07] requirements | 修订方案二为"事务内并行"
+
+应讨论要求重写 batch-second-check-optimization 方案二：改为"两个热点不移出事务、事务内并行"。评估结论——可行但必须拆开执行：子线程不继承 Spring 事务，标签 DB 写（updateExt/updateTagCode）必须留在主事务；兴站 `directCreateXzSingleActivity` 已是 `REQUIRES_NEW` 独立事务（且共享 `transactionTemplate` 可变传播级别是并发雷，并行前必修）；锁与连接仍长占，仅作过渡。
+
+**更新**: wiki/synthesis/batch-second-check-optimization.md — 4.2 方案二重写
+
+## [2026-10-07] requirements | 核实方案三：MktTagFacade 不支持批量创建
+
+核实结论：`MktTagFacade` 创建类方法仅 `createTag`（单条）与 `createTagWithRequestId`（幂等单条），全代码库无批量创建方法；本场景每活动一个不同标签，单条请求无法覆盖。方案三依赖下游新增批量 Facade（跨系统改造），从备选方案移除。
+
+**更新**: wiki/synthesis/batch-second-check-optimization.md — 4.3 方案三改为"核实后不可行"
+
+---
+
+## [2026-10-07] implementation | 批量复审优化落地于 marketing-megrez 分支 feature/batch-second-check-optimization
+
+在 marketing-megrez 仓库实现方案2（兴站合并读取 + 标签移出事务）：
+1. `FourFactorSupport.batchCreateXzSingleActivity` 预取式重写：出资/主站商品按活动维度一次、兴站五要素/四要素/白名单仓按省区各一次，外部 RPC 由 6N 次降为常数次；新增 `doCreateXzSingleActivity`，`queryAndBuildCreateXzSingleActivityDTO` 拆 7/8 参重载。原单活动入口 `createXzSingleActivity` 未动。
+2. `SubmissionServiceImpl.haSecondCheckPass`：`createSkuSnTag` 移出主事务到事务提交后同步执行（外部 RPC 不再占 DB 连接、标签失败不回滚复审结果）；分布式锁仍覆盖该方法，异步化留待后续。
+
+**注**：本机构建无法验证（m2 缺 SNAPSHOT、nexus 不可达、根 pom 有既有配置问题），改动经人工逐段复查未编译，需 CI 验证。
+
+**更新**: wiki/synthesis/batch-second-check-optimization.md — 4.2.1 实施状态；index.md — 摘要已同步
+
+---
+
+## [2026-10-07] requirements | 删除"事务内并行"方案二，改写为合并读取+标签异步
+
+应讨论要求：删掉 batch-second-check-optimization 原方案二（事务内并行，用户认为过复杂），重写为"兴站合并读取 + 标签后置异步（推荐）"。核心：`createXzSingleActivity` 循环内本为批量接口（queryFundInfoResultMap / queryActivityProductInfoMap / getXzSkuSnMapByMainSkuSn 入参均是 List/Set）却逐活动调用，改为循环外各查一次将 RPC 降为常数次；`createTag` 单条 RPC（方案三已证无法批量）移至事务后线程池/MQ 异步，失败任务表兜底。零并发代码、事务边界不变。
+
+**更新**: wiki/synthesis/batch-second-check-optimization.md — 方案二整节重写
+
+---
+
 ## [2026-09-28] technical-review | 招商商品报名批量化改造技术方案
 
 新增 [[wiki/synthesis/bid-batch-optimization|bid-batch-optimization]]，覆盖两个新接口：
@@ -754,3 +1166,33 @@ marketing-activity 项目对应的数据库是 `frxs_marketing_node`（营销基
 | actcenter/ActCenterDrawEngineManager | service-impl | 移除 1 个多余 import |
 
 **分支**: del_superHotItem（基于 master，涉及 marketing-venue + web-marketing-prod）
+
+## [2026-11-30] query | 30C 批量关联商品是否查询拍档接口
+
+查 30C 批量关联商品（multiActivityBindItem）链路是否调用拍档接口。结论：**不会**。报名主链路（商品预加载 → 逐活动锁/校验 → SubmissionSupport.bindItem 落库 → 兴站异步补绑）各环节均无 PartnerManager/PartnerClient 引用。拍档接口只在三个场景被调：① 创建/编辑提报活动时灰度内运营区域权限校验（AbstractActivitySaveParamCheckStrategy.java:99）；② 供应商企微报名提醒按供应商查拍档 UID（SubmissionServiceImpl.java:1084）；③ 独立查询端点 queryBuyer / getPartnerInfoByLoginUser。
+
+**新增**: wiki/traces/multi-bind-item-partner-interface-check.md
+
+## [2026-12-04] technical-review | 30C 多活动批量关联增量：一致性接口 true 返回详情 + 逐活动映射橱窗
+
+Grill 确认 30C 增量需求共识。① scope/consistent：consistent=true 时也返回 activityScopes 详情（实现仅去掉 guard，DTO 不动，不排序，比较逻辑不变）；② multiActivityBindItem：删除 itemScopeId（前后端同版本上线，无过渡窗口），新增 activityScopeRelations 映射列表，元素 {activityId, itemScopeId, itemScopeName} 且 ID/name 二选一；列表必须与 activityIds 严格一一对应（缺/重/外 activityId → 整请求参数错误），name 解析不到或同名歧义同样整请求报错，name 前置批量解析后逐活动循环内零改动，兴站异步补绑零改动；不做归属/层级/跨活动对应校验（与现有单活动 bindItem 信任模型一致）。
+
+**更新**: wiki/synthesis/scope-consistent-query.md、wiki/synthesis/multi-activity-bind-item.md（各增「2026-12-04 增量」章节）
+
+## [2026-12-05] technical-review | 30C 多活动批量关联橱窗映射整体技术方案归档
+
+应要求将本次 30C 增量整理为独立技术方案页：两接口（scope/consistent 一致时也返回详情；multiActivityBindItem 逐活动映射橱窗）完整定义、JSON 请求/响应示例、六个参数错误场景、处理流程、代码改动清单与联调要点。代码已实现于 marketing-megrez 分支 feature/multi-activity-scope-relation（facade-api + service-impl 编译通过，改动未提交）。
+
+**新增**: wiki/synthesis/multi-activity-scope-relation.md
+
+## [2026-12-07] query | 招商加标失败的日志落点确认
+
+确认"复审通过加标签失败"是否有日志。结论：大部分失败有 ERROR 日志可搜——招商侧 TagClient 记「调用营销智能-修改标签明细失败」（含 tagCode+skuSn+原因，定位失败商品最直接）、auditPassHandler catch 记「商品标签-审核通过处理异常」、标签服务侧记「执行编辑标签规则操作, 获取分布式锁异常」（只含 tagCode）；跳过路径（未同步商品线）为 WARN。**盲区**：标签服务正常返回但打标成功集合为空时，招商侧静默返回 false，无日志无埋点，只能靠标签↔报名对账发现。
+
+**更新**: wiki/traces/bid-tag-count-less-than-report.md（新增「失败时的日志落点」章节）
+
+## [2026-12-07] query | 兴站 getStoreSkuSnMapByGoodsSkus 接口使用情况
+
+查 `com.xsyx.million.facade.external.impl.marketing.MarketingActivityFacadeImpl#getStoreSkuSnMapByGoodsSkus`（主站 skuSn → 兴站 skuSn 映射）有哪些地方在用。结论：demo 工作区（营销线 40+ 仓库，全量 git grep 含 XML）内已无实际调用——只有 marketing-bidding 和 marketing-megrez 各封装了一个 @Deprecated 方法（bidding：MillionExternalClient.java:48；megrez：MillionExternalClient.java:51 的 querySimilarMillionProducts List 重载），两者在各自仓库内均无调用方，是死代码；实际"主站→兴站 skuSn"链路走商品基础侧 ActivityProductFacade#querySimilarMillionProducts（五要素/四要素）。provider（兴站侧）源码不在本机，其他团队是否仍调用需找兴站对接人（周政、邹东坡）确认。
+
+**新增**: wiki/traces/million-getstoreskusnmap-usage.md
